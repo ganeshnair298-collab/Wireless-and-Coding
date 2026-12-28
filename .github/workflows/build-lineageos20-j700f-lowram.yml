@@ -63,12 +63,30 @@ jobs:
             /var/lib/docker
           sudo apt-get clean
 
-          # Create 16GB swapfile to prevent LLVM/Soong OOM on 16GB runner
+          # Create 16GB swapfile on whichever mount has more free space
+          ROOT_FREE=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          MNT_FREE=$(df -BG --output=avail /mnt | tail -1 | tr -dc '0-9')
+          echo "Free space: /=${ROOT_FREE}G, /mnt=${MNT_FREE}G"
+
           sudo swapoff -a || true
-          sudo fallocate -l 16G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          if [ "$MNT_FREE" -gt "$ROOT_FREE" ]; then
+            SWAP_PATH="/mnt/swapfile"
+            BUILD_ROOT="/mnt/los_work"
+          else
+            SWAP_PATH="/swapfile"
+            BUILD_ROOT="$HOME/los_work"
+          fi
+
+          sudo fallocate -l 16G "$SWAP_PATH"
+          sudo chmod 600 "$SWAP_PATH"
+          sudo mkswap "$SWAP_PATH"
+          sudo swapon "$SWAP_PATH"
+
+          # Create build directory with proper ownership and symlink to /mnt/los
+          sudo mkdir -p "$BUILD_ROOT"
+          sudo chown -R "$USER:$USER" "$BUILD_ROOT"
+          sudo rm -rf /mnt/los
+          sudo ln -s "$BUILD_ROOT" /mnt/los
 
           echo "=== Disk & Memory after cleanup ==="
           df -h
@@ -99,7 +117,6 @@ jobs:
       - name: 3. Initialize & shallow-sync LineageOS 20 + j7elte trees
         run: |
           set -e
-          mkdir -p /mnt/los && sudo chown -R "$USER:$USER" /mnt/los
           cd /mnt/los
 
           repo init --depth=1 --git-lfs \
@@ -132,13 +149,6 @@ jobs:
                      clone-depth="1" />
           </manifest>
           EOF
-
-          # Substitute GitHub inputs into local manifest
-          sed -i "s|\${{ github.event.inputs.device_repo }}|${{ github.event.inputs.device_repo }}|g" .repo/local_manifests/j7elte.xml
-          sed -i "s|\${{ github.event.inputs.common_repo }}|${{ github.event.inputs.common_repo }}|g" .repo/local_manifests/j7elte.xml
-          sed -i "s|\${{ github.event.inputs.kernel_repo }}|${{ github.event.inputs.kernel_repo }}|g" .repo/local_manifests/j7elte.xml
-          sed -i "s|\${{ github.event.inputs.vendor_repo }}|${{ github.event.inputs.vendor_repo }}|g" .repo/local_manifests/j7elte.xml
-          sed -i "s|\${{ github.event.inputs.trees_branch }}|${{ github.event.inputs.trees_branch }}|g" .repo/local_manifests/j7elte.xml
 
           repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j$(nproc)
 
