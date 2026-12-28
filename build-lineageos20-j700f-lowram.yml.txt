@@ -1,0 +1,242 @@
+name: Build LineageOS 20 (Android 13) Low-RAM for Galaxy J700F (j7elte)
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_branch:
+        description: "LineageOS branch"
+        default: "lineage-20.0"
+        required: true
+      device_repo:
+        description: "j7elte device tree (owner/repo)"
+        default: "html6405/android_device_samsung_j7elte"
+        required: true
+      common_repo:
+        description: "universal7580-common tree (owner/repo)"
+        default: "html6405/android_device_samsung_universal7580-common"
+        required: true
+      kernel_repo:
+        description: "Exynos 7580 kernel tree (owner/repo)"
+        default: "html6405/android_kernel_samsung_universal7580"
+        required: true
+      vendor_repo:
+        description: "Samsung vendor blobs repo (owner/repo)"
+        default: "html6405/proprietary_vendor_samsung"
+        required: true
+      trees_branch:
+        description: "Device/kernel/vendor branch"
+        default: "lineage-20.0"
+        required: true
+      enable_low_ram_go:
+        description: "Enable Android Go low-RAM mode (ro.config.low_ram=true)"
+        type: boolean
+        default: true
+      strip_bloat_apps:
+        description: "Remove heavy/unused Lineage & AOSP system apps"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-j7elte-lowram:
+    # Public repositories get unlimited free minutes on 4-vCPU / 16GB RAM runners
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: 1. Free runner disk space & create 16GB swap
+        run: |
+          set -e
+          echo "=== Disk before cleanup ==="
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /usr/local/graalvm \
+            /usr/share/swift \
+            /var/lib/docker
+          sudo apt-get clean
+
+          # Create 16GB swapfile to prevent LLVM/Soong OOM on 16GB runner
+          sudo swapoff -a || true
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+
+          echo "=== Disk & Memory after cleanup ==="
+          df -h
+          free -h
+
+      - name: 2. Install Android 13 / LineageOS 20 build dependencies
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
+            lib32z1-dev libelf-dev liblz4-tool libncurses5 libncurses5-dev \
+            libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync \
+            schedtool squashfs-tools xsltproc zip zlib1g-dev python-is-python3 \
+            openjdk-11-jdk
+
+          mkdir -p ~/bin
+          curl -sSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+          git config --global user.name "GitHub Builder"
+          git config --global user.email "builder@users.noreply.github.com"
+          git config --global color.ui false
+          git lfs install
+
+      - name: 3. Initialize & shallow-sync LineageOS 20 + j7elte trees
+        run: |
+          set -e
+          mkdir -p /mnt/los && sudo chown -R "$USER:$USER" /mnt/los
+          cd /mnt/los
+
+          repo init --depth=1 --git-lfs \
+            -u https://github.com/LineageOS/android.git \
+            -b "${{ github.event.inputs.manifest_branch }}"
+
+          mkdir -p .repo/local_manifests
+          cat << 'EOF' > .repo/local_manifests/j7elte.xml
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <project name="${{ github.event.inputs.device_repo }}"
+                     path="device/samsung/j7elte"
+                     remote="github"
+                     revision="${{ github.event.inputs.trees_branch }}"
+                     clone-depth="1" />
+            <project name="${{ github.event.inputs.common_repo }}"
+                     path="device/samsung/universal7580-common"
+                     remote="github"
+                     revision="${{ github.event.inputs.trees_branch }}"
+                     clone-depth="1" />
+            <project name="${{ github.event.inputs.kernel_repo }}"
+                     path="kernel/samsung/universal7580"
+                     remote="github"
+                     revision="${{ github.event.inputs.trees_branch }}"
+                     clone-depth="1" />
+            <project name="${{ github.event.inputs.vendor_repo }}"
+                     path="vendor/samsung"
+                     remote="github"
+                     revision="${{ github.event.inputs.trees_branch }}"
+                     clone-depth="1" />
+          </manifest>
+          EOF
+
+          # Substitute GitHub inputs into local manifest
+          sed -i "s|\${{ github.event.inputs.device_repo }}|${{ github.event.inputs.device_repo }}|g" .repo/local_manifests/j7elte.xml
+          sed -i "s|\${{ github.event.inputs.common_repo }}|${{ github.event.inputs.common_repo }}|g" .repo/local_manifests/j7elte.xml
+          sed -i "s|\${{ github.event.inputs.kernel_repo }}|${{ github.event.inputs.kernel_repo }}|g" .repo/local_manifests/j7elte.xml
+          sed -i "s|\${{ github.event.inputs.vendor_repo }}|${{ github.event.inputs.vendor_repo }}|g" .repo/local_manifests/j7elte.xml
+          sed -i "s|\${{ github.event.inputs.trees_branch }}|${{ github.event.inputs.trees_branch }}|g" .repo/local_manifests/j7elte.xml
+
+          repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j$(nproc)
+
+          # CRITICAL on GitHub Free runners: delete .repo metadata (~25GB) before building
+          rm -rf .repo
+          df -h
+
+      - name: 4. Apply Low-RAM (Android Go) & System Debloat patches
+        run: |
+          set -e
+          cd /mnt/los
+          DEV_DIR="device/samsung/j7elte"
+          MK_FILE="$DEV_DIR/lineage_j7elte.mk"
+
+          if [ "${{ github.event.inputs.enable_low_ram_go }}" = "true" ]; then
+            echo "=== Applying Low-RAM / Android Go properties ==="
+            cat << 'EOF' >> "$MK_FILE"
+
+          # === Low-RAM 1.5GB J700F Optimization ===
+          PRODUCT_PROPERTY_OVERRIDES += \
+              ro.config.low_ram=true \
+              ro.surface_flinger.supports_background_blur=0 \
+              persist.sys.sf.disable_blurs=1 \
+              ro.lmk.kill_heaviest_task=true \
+              ro.lmk.use_psi=true \
+              ro.sys.fw.bg_apps_limit=8 \
+              config.disable_consumerir=true \
+              dalvik.vm.heapstartsize=8m \
+              dalvik.vm.heapgrowthlimit=96m \
+              dalvik.vm.heapsize=256m \
+              dalvik.vm.heaptargetutilization=0.75 \
+              dalvik.vm.heapminfree=512k \
+              dalvik.vm.heapmaxfree=4m \
+              persist.device_config.runtime_native_boot.iorap_readahead_enable=false
+          EOF
+          fi
+
+          if [ "${{ github.event.inputs.strip_bloat_apps }}" = "true" ]; then
+            echo "=== Adding compile-time System Debloat override module ==="
+            mkdir -p "$DEV_DIR/lowram_debloat"
+            cat << 'EOF' > "$DEV_DIR/lowram_debloat/Android.bp"
+          prebuilt_etc {
+              name: "LowRamDebloatStub",
+              src: "debloat.txt",
+              overrides: [
+                  "Jelly",
+                  "Eleven",
+                  "Etar",
+                  "Recorder",
+                  "Gallery2",
+                  "Glimpse",
+                  "Seedvault",
+                  "LiveWallpapersPicker",
+                  "PhotoTable",
+                  "BasicDreams",
+                  "PrintSpooler",
+                  "BuiltInPrintService",
+                  "Traceur",
+                  "EasterEgg",
+                  "WallpaperBackup",
+                  "Updater",
+                  "Email",
+                  "Exchange2",
+                  "QuickSearchBox",
+                  "Stk",
+              ],
+          }
+          EOF
+            echo "j7elte-lowram-debloat" > "$DEV_DIR/lowram_debloat/debloat.txt"
+            echo "PRODUCT_PACKAGES += LowRamDebloatStub" >> "$MK_FILE"
+          fi
+
+      - name: 5. Compile LineageOS 20 Low-RAM ROM (m bacon)
+        run: |
+          set -e
+          cd /mnt/los
+          export USE_CCACHE=0
+          export WITH_DEXPREOPT=false
+          export BUILD_BROKEN_DUP_RULES=true
+          export BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES=true
+          export _JAVA_OPTIONS="-Xmx10g"
+
+          source build/envsetup.sh
+          lunch lineage_j7elte-userdebug
+          mka bacon -j$(nproc)
+
+          ls -lh out/target/product/j7elte/lineage-*.zip
+
+      - name: 6. Publish flashable TWRP ZIP to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "j7elte-lowram-${{ github.run_number }}"
+          name: "LineageOS 20 Low-RAM j7elte (Build #${{ github.run_number }})"
+          body: |
+            Unofficial Low-RAM Android 13 (LineageOS 20.0) build for Samsung Galaxy J7 (`SM-J700F` / `j7elte`).
+            - `ro.config.low_ram=true` (Android Go memory profile)
+            - Blurs & heavy system bloat stripped at compile time
+            - Flash via TWRP (clean wipe recommended; no root required)
+          files: |
+            /mnt/los/out/target/product/j7elte/lineage-*.zip
+            /mnt/los/out/target/product/j7elte/lineage-*.zip.sha256sum
