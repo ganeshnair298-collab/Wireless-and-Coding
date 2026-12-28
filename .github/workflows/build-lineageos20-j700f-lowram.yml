@@ -1,31 +1,11 @@
-name: Build LineageOS 20 (Android 13) Low-RAM for Galaxy J700F (j7elte)
+name: Repack HTML6405 LineageOS 20 Low-RAM (j7elte)
 
 on:
   workflow_dispatch:
     inputs:
-      manifest_branch:
-        description: "LineageOS branch"
-        default: "lineage-20.0"
-        required: true
-      device_repo:
-        description: "j7elte device tree (owner/repo)"
-        default: "html6405/android_device_samsung_j7elte"
-        required: true
-      common_repo:
-        description: "universal7580-common tree (owner/repo)"
-        default: "html6405/android_device_samsung_universal7580-common"
-        required: true
-      kernel_repo:
-        description: "Exynos 7580 kernel tree (owner/repo)"
-        default: "html6405/android_kernel_samsung_universal7580"
-        required: true
-      vendor_repo:
-        description: "Samsung vendor blobs repo (owner/repo)"
-        default: "html6405/proprietary_vendor_samsung"
-        required: true
-      trees_branch:
-        description: "Device/kernel/vendor branch"
-        default: "lineage-20.0"
+      rom_url:
+        description: "Direct ROM ZIP URL"
+        default: "https://ota.html6405.com/j7elte/LOS20/20.0-20230925-HTML6405-j7elte.zip"
         required: true
       enable_low_ram_go:
         description: "Enable Android Go low-RAM mode (ro.config.low_ram=true)"
@@ -35,218 +15,225 @@ on:
         description: "Remove heavy/unused Lineage & AOSP system apps"
         type: boolean
         default: true
+      disable_boot_anim:
+        description: "Disable boot animation (faster boot, less RAM spike)"
+        type: boolean
+        default: true
+      brotli_level:
+        description: "Brotli compression (1=fastest, 3=balanced, 6=smaller zip)"
+        default: "3"
+        required: true
 
 permissions:
   contents: write
 
 jobs:
-  build-j7elte-lowram:
-    # Public repositories get unlimited free minutes on 4-vCPU / 16GB RAM runners
+  repack-j7elte-lowram:
     runs-on: ubuntu-22.04
-    timeout-minutes: 360
+    timeout-minutes: 60
 
     steps:
-      - name: 1. Free runner disk space & create 16GB swap
-        run: |
-          set -e
-          echo "=== Disk before cleanup ==="
-          df -h
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /opt/ghc \
-            /opt/hostedtoolcache \
-            /usr/local/lib/android \
-            /usr/local/share/boost \
-            /usr/local/share/chromium \
-            /usr/local/graalvm \
-            /usr/share/swift \
-            /var/lib/docker
-          sudo apt-get clean
-
-          # Create 16GB swapfile on whichever mount has more free space
-          ROOT_FREE=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
-          MNT_FREE=$(df -BG --output=avail /mnt | tail -1 | tr -dc '0-9')
-          echo "Free space: /=${ROOT_FREE}G, /mnt=${MNT_FREE}G"
-
-          sudo swapoff -a || true
-          if [ "$MNT_FREE" -gt "$ROOT_FREE" ]; then
-            SWAP_PATH="/mnt/swapfile"
-            BUILD_ROOT="/mnt/los_work"
-          else
-            SWAP_PATH="/swapfile"
-            BUILD_ROOT="$HOME/los_work"
-          fi
-
-          sudo fallocate -l 16G "$SWAP_PATH"
-          sudo chmod 600 "$SWAP_PATH"
-          sudo mkswap "$SWAP_PATH"
-          sudo swapon "$SWAP_PATH"
-
-          # Create build directory with proper ownership and symlink to /mnt/los
-          sudo mkdir -p "$BUILD_ROOT"
-          sudo chown -R "$USER:$USER" "$BUILD_ROOT"
-          sudo rm -rf /mnt/los
-          sudo ln -s "$BUILD_ROOT" /mnt/los
-
-          echo "=== Disk & Memory after cleanup ==="
-          df -h
-          free -h
-
-      - name: 2. Install Android 13 / LineageOS 20 build dependencies
+      - name: 1. Install repack tools (brotli, sdat2img, img2sdat)
         run: |
           set -e
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
-            git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
-            lib32z1-dev libelf-dev liblz4-tool libncurses5 libncurses5-dev \
-            libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync \
-            schedtool squashfs-tools xsltproc zip zlib1g-dev python-is-python3 \
-            openjdk-11-jdk
+            brotli curl unzip zip android-sdk-libsparse-utils e2fsprogs python3 git rsync
 
-          mkdir -p ~/bin
-          curl -sSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
-          chmod a+x ~/bin/repo
-          echo "$HOME/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/tools"
+          git clone --depth=1 https://github.com/xpirt/sdat2img.git "$HOME/tools/sdat2img"
+          git clone --depth=1 https://github.com/xpirt/img2sdat.git "$HOME/tools/img2sdat"
 
-          git config --global user.name "GitHub Builder"
-          git config --global user.email "builder@users.noreply.github.com"
-          git config --global color.ui false
-          git lfs install
-
-      - name: 3. Initialize & shallow-sync LineageOS 20 + j7elte trees
+      - name: 2. Download HTML6405 LineageOS 20 ROM directly
         run: |
           set -e
-          cd /mnt/los
+          mkdir -p "$HOME/work/rom" "$HOME/work/mnt"
+          cd "$HOME/work"
 
-          repo init --depth=1 --git-lfs \
-            -u https://github.com/LineageOS/android.git \
-            -b "${{ github.event.inputs.manifest_branch }}"
+          echo "Downloading: ${{ github.event.inputs.rom_url }}"
+          curl -fSL --retry 3 --retry-delay 5 \
+            -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36" \
+            "${{ github.event.inputs.rom_url }}" \
+            -o input_rom.zip
 
-          mkdir -p .repo/local_manifests
-          cat << 'EOF' > .repo/local_manifests/j7elte.xml
-          <?xml version="1.0" encoding="UTF-8"?>
-          <manifest>
-            <project name="${{ github.event.inputs.device_repo }}"
-                     path="device/samsung/j7elte"
-                     remote="github"
-                     revision="${{ github.event.inputs.trees_branch }}"
-                     clone-depth="1" />
-            <project name="${{ github.event.inputs.common_repo }}"
-                     path="device/samsung/universal7580-common"
-                     remote="github"
-                     revision="${{ github.event.inputs.trees_branch }}"
-                     clone-depth="1" />
-            <project name="${{ github.event.inputs.kernel_repo }}"
-                     path="kernel/samsung/universal7580"
-                     remote="github"
-                     revision="${{ github.event.inputs.trees_branch }}"
-                     clone-depth="1" />
-            <project name="${{ github.event.inputs.vendor_repo }}"
-                     path="vendor/samsung"
-                     remote="github"
-                     revision="${{ github.event.inputs.trees_branch }}"
-                     clone-depth="1" />
-          </manifest>
-          EOF
+          ls -lh input_rom.zip
+          unzip -t input_rom.zip > /dev/null
+          unzip -q input_rom.zip -d rom/
+          ls -lh rom/
 
-          repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j$(nproc)
-
-          # CRITICAL on GitHub Free runners: delete .repo metadata (~25GB) before building
-          rm -rf .repo
-          df -h
-
-      - name: 4. Apply Low-RAM (Android Go) & System Debloat patches
+      - name: 3. Extract system.img, debloat & apply Low-RAM tweaks
         run: |
           set -e
-          cd /mnt/los
-          DEV_DIR="device/samsung/j7elte"
-          MK_FILE="$DEV_DIR/lineage_j7elte.mk"
+          cd "$HOME/work"
 
-          if [ "${{ github.event.inputs.enable_low_ram_go }}" = "true" ]; then
-            echo "=== Applying Low-RAM / Android Go properties ==="
-            cat << 'EOF' >> "$MK_FILE"
-
-          # === Low-RAM 1.5GB J700F Optimization ===
-          PRODUCT_PROPERTY_OVERRIDES += \
-              ro.config.low_ram=true \
-              ro.surface_flinger.supports_background_blur=0 \
-              persist.sys.sf.disable_blurs=1 \
-              ro.lmk.kill_heaviest_task=true \
-              ro.lmk.use_psi=true \
-              ro.sys.fw.bg_apps_limit=8 \
-              config.disable_consumerir=true \
-              dalvik.vm.heapstartsize=8m \
-              dalvik.vm.heapgrowthlimit=96m \
-              dalvik.vm.heapsize=256m \
-              dalvik.vm.heaptargetutilization=0.75 \
-              dalvik.vm.heapminfree=512k \
-              dalvik.vm.heapmaxfree=4m \
-              persist.device_config.runtime_native_boot.iorap_readahead_enable=false
-          EOF
+          if [ -f rom/system.new.dat.br ]; then
+            echo "=== Decompressing system.new.dat.br ==="
+            brotli -d rom/system.new.dat.br -o rom/system.new.dat
+            rm -f rom/system.new.dat.br
           fi
+
+          if [ -f rom/system.new.dat ] && [ -f rom/system.transfer.list ]; then
+            echo "=== Converting system.new.dat -> system.img ==="
+            python3 "$HOME/tools/sdat2img/sdat2img.py" \
+              rom/system.transfer.list rom/system.new.dat system.img
+            rm -f rom/system.new.dat
+          elif [ -f rom/system.img ]; then
+            mv rom/system.img system.img
+          else
+            echo "ERROR: Could not find system.new.dat.br, system.new.dat, or system.img inside ROM zip."
+            ls -la rom/
+            exit 1
+          fi
+
+          echo "=== Mounting system.img ==="
+          e2fsck -fy system.img || true
+          sudo mount -o loop,rw system.img "$HOME/work/mnt"
+
+          # Detect system-as-root vs legacy layout
+          if [ -d "$HOME/work/mnt/system/app" ]; then
+            SYS="$HOME/work/mnt/system"
+          else
+            SYS="$HOME/work/mnt"
+          fi
+          echo "Detected system root: $SYS"
 
           if [ "${{ github.event.inputs.strip_bloat_apps }}" = "true" ]; then
-            echo "=== Adding compile-time System Debloat override module ==="
-            mkdir -p "$DEV_DIR/lowram_debloat"
-            cat << 'EOF' > "$DEV_DIR/lowram_debloat/Android.bp"
-          prebuilt_etc {
-              name: "LowRamDebloatStub",
-              src: "debloat.txt",
-              overrides: [
-                  "Jelly",
-                  "Eleven",
-                  "Etar",
-                  "Recorder",
-                  "Gallery2",
-                  "Glimpse",
-                  "Seedvault",
-                  "LiveWallpapersPicker",
-                  "PhotoTable",
-                  "BasicDreams",
-                  "PrintSpooler",
-                  "BuiltInPrintService",
-                  "Traceur",
-                  "EasterEgg",
-                  "WallpaperBackup",
-                  "Updater",
-                  "Email",
-                  "Exchange2",
-                  "QuickSearchBox",
-                  "Stk",
-              ],
-          }
-          EOF
-            echo "j7elte-lowram-debloat" > "$DEV_DIR/lowram_debloat/debloat.txt"
-            echo "PRODUCT_PACKAGES += LowRamDebloatStub" >> "$MK_FILE"
+            echo "=== Removing heavy/unused system apps ==="
+            BLOAT_APPS=(
+              "Jelly"
+              "Eleven"
+              "Etar"
+              "Recorder"
+              "Gallery2"
+              "Glimpse"
+              "Seedvault"
+              "LiveWallpapersPicker"
+              "PhotoTable"
+              "BasicDreams"
+              "PrintSpooler"
+              "BuiltInPrintService"
+              "Traceur"
+              "EasterEgg"
+              "WallpaperBackup"
+              "Updater"
+              "Email"
+              "Exchange2"
+              "QuickSearchBox"
+              "Stk"
+              "Browser2"
+              "ExactCalculator"
+              "Music"
+              "Snap"
+              "Aperture"
+              "AudioFX"
+              "Profiles"
+              "FM2"
+              "TrebuchetQuickStep"
+            )
+            # Note: keep TrebuchetQuickStep unless you have another launcher installed!
+            for app in "${BLOAT_APPS[@]}"; do
+              if [ "$app" = "TrebuchetQuickStep" ]; then
+                continue
+              fi
+              for dir in \
+                "$SYS/app/$app" \
+                "$SYS/priv-app/$app" \
+                "$SYS/product/app/$app" \
+                "$SYS/product/priv-app/$app" \
+                "$SYS/system_ext/app/$app" \
+                "$SYS/system_ext/priv-app/$app"; do
+                if [ -d "$dir" ]; then
+                  echo "Removing: $dir"
+                  sudo rm -rf "$dir"
+                fi
+              done
+            done
           fi
 
-      - name: 5. Compile LineageOS 20 Low-RAM ROM (m bacon)
+          if [ "${{ github.event.inputs.enable_low_ram_go }}" = "true" ]; then
+            echo "=== Applying Low-RAM (Android Go) properties ==="
+            PROP="$SYS/build.prop"
+            if [ -f "$PROP" ]; then
+              for key in \
+                "ro.config.low_ram" \
+                "ro.surface_flinger.supports_background_blur" \
+                "persist.sys.sf.disable_blurs" \
+                "ro.lmk.kill_heaviest_task" \
+                "ro.lmk.use_psi" \
+                "ro.sys.fw.bg_apps_limit" \
+                "dalvik.vm.heapstartsize" \
+                "dalvik.vm.heapgrowthlimit" \
+                "dalvik.vm.heapsize" \
+                "dalvik.vm.heaptargetutilization" \
+                "dalvik.vm.heapminfree" \
+                "dalvik.vm.heapmaxfree" \
+                "persist.device_config.runtime_native_boot.iorap_readahead_enable" \
+                "debug.sf.nobootanimation"; do
+                sudo sed -i "/^${key}=/d" "$PROP"
+              done
+
+              sudo bash -c "cat >> '$PROP'" << 'EOF'
+
+          # === J700F Low-RAM / Android Go Profile ===
+          ro.config.low_ram=true
+          ro.surface_flinger.supports_background_blur=0
+          persist.sys.sf.disable_blurs=1
+          ro.lmk.kill_heaviest_task=true
+          ro.lmk.use_psi=true
+          ro.sys.fw.bg_apps_limit=8
+          dalvik.vm.heapstartsize=8m
+          dalvik.vm.heapgrowthlimit=96m
+          dalvik.vm.heapsize=256m
+          dalvik.vm.heaptargetutilization=0.75
+          dalvik.vm.heapminfree=512k
+          dalvik.vm.heapmaxfree=4m
+          persist.device_config.runtime_native_boot.iorap_readahead_enable=false
+          EOF
+            fi
+          fi
+
+          if [ "${{ github.event.inputs.disable_boot_anim }}" = "true" ] && [ -f "$SYS/build.prop" ]; then
+            echo "debug.sf.nobootanimation=1" | sudo tee -a "$SYS/build.prop" > /dev/null
+          fi
+
+          sync
+          sudo umount "$HOME/work/mnt"
+          e2fsck -fy system.img || true
+
+      - name: 4. Repack system.new.dat.br & flashable TWRP ZIP
         run: |
           set -e
-          cd /mnt/los
-          export USE_CCACHE=0
-          export WITH_DEXPREOPT=false
-          export BUILD_BROKEN_DUP_RULES=true
-          export BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES=true
-          export _JAVA_OPTIONS="-Xmx10g"
+          cd "$HOME/work"
 
-          source build/envsetup.sh
-          lunch lineage_j7elte-userdebug
-          mka bacon -j$(nproc)
+          echo "=== Converting system.img -> sparse -> system.new.dat.br ==="
+          img2simg system.img system_sparse.img
+          rm -f system.img
 
-          ls -lh out/target/product/j7elte/lineage-*.zip
+          python3 "$HOME/tools/img2sdat/img2sdat.py" \
+            -v 4 -o rom -p system system_sparse.img
+          rm -f system_sparse.img
 
-      - name: 6. Publish flashable TWRP ZIP to GitHub Releases
+          brotli -q "${{ github.event.inputs.brotli_level }}" -f rom/system.new.dat -o rom/system.new.dat.br
+          rm -f rom/system.new.dat
+
+          OUT_ZIP="$HOME/work/20.0-20230925-LOWRAM-HTML6405-j7elte-b${{ github.run_number }}.zip"
+          cd "$HOME/work/rom"
+          zip -r -1 "$OUT_ZIP" .
+          cd "$HOME/work"
+          sha256sum "$OUT_ZIP" > "$OUT_ZIP.sha256sum"
+          ls -lh "$OUT_ZIP" "$OUT_ZIP.sha256sum"
+
+      - name: 5. Publish repacked ROM to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "j7elte-lowram-${{ github.run_number }}"
-          name: "LineageOS 20 Low-RAM j7elte (Build #${{ github.run_number }})"
+          tag_name: "j7elte-los20-lowram-${{ github.run_number }}"
+          name: "LineageOS 20 Low-RAM j7elte (HTML6405 Build #${{ github.run_number }})"
           body: |
-            Unofficial Low-RAM Android 13 (LineageOS 20.0) build for Samsung Galaxy J7 (`SM-J700F` / `j7elte`).
+            Repacked Low-RAM Android 13 (LineageOS 20.0) ROM for Samsung Galaxy J7 (`SM-J700F` / `j7elte`), based on `20.0-20230925-HTML6405-j7elte.zip`.
             - `ro.config.low_ram=true` (Android Go memory profile)
-            - Blurs & heavy system bloat stripped at compile time
-            - Flash via TWRP (clean wipe recommended; no root required)
+            - Blurs & boot animation disabled; unused system apps removed
+            - Launcher (`TrebuchetQuickStep`), Wi-Fi, Settings, Phone & WebView kept intact
+            - Flash in TWRP (no root required)
           files: |
-            /mnt/los/out/target/product/j7elte/lineage-*.zip
-            /mnt/los/out/target/product/j7elte/lineage-*.zip.sha256sum
+            /home/runner/work/20.0-20230925-LOWRAM-HTML6405-j7elte-b*.zip
+            /home/runner/work/20.0-20230925-LOWRAM-HTML6405-j7elte-b*.zip.sha256sum
