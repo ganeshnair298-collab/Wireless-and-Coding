@@ -27,6 +27,21 @@ on:
         description: "Bake hidden VM tuning + smart 60s low-RAM cache trim into ROM"
         type: boolean
         default: true
+      cpu_perf_mode:
+        description: "CPU performance profile (turbo=fast interactive, max_locked=performance governor, stock=untouched)"
+        type: choice
+        options:
+          - turbo
+          - max_locked
+          - stock
+        default: turbo
+      volume_panel_side:
+        description: "LineageOS Volume panel side (right=default, left=near top-left button area)"
+        type: choice
+        options:
+          - right
+          - left
+        default: left
       brotli_level:
         description: "Brotli compression (1=fastest, 3=balanced, 6=smaller zip)"
         default: "3"
@@ -69,7 +84,7 @@ jobs:
           unzip -q input_rom.zip -d rom/
           ls -lh rom/
 
-      - name: 3. Extract system.img, debloat, patch Power HAL & apply Low-RAM tweaks
+      - name: 3. Extract system.img, debloat, patch Power HAL & apply performance tweaks
         run: |
           set -e
           cd "$HOME/work"
@@ -96,6 +111,7 @@ jobs:
           echo "=== Mounting system.img ==="
           e2fsck -fy system.img || true
           sudo mount -o loop,rw system.img "$HOME/work/mnt"
+          df -h "$HOME/work/mnt"
 
           # Detect system-as-root vs legacy layout
           if [ -d "$HOME/work/mnt/system/app" ]; then
@@ -277,11 +293,89 @@ jobs:
             sudo setfattr -n security.selinux -v u:object_r:system_file:s0 "$BOOST_SH" "$INIT_RC" 2>/dev/null || true
           fi
 
+          CPU_MODE="${{ github.event.inputs.cpu_perf_mode }}"
+          VOL_SIDE="${{ github.event.inputs.volume_panel_side }}"
+          VOL_LEFT="0"
+          [ "$VOL_SIDE" = "left" ] && VOL_LEFT="1"
+
+          echo "=== Baking Exynos 7580 CPU profile ($CPU_MODE) & Volume panel side ($VOL_SIDE) ==="
+          CPU_RC="$SYS/etc/init/j7_cpuperf.rc"
+          CPU_SH="$SYS/etc/j7_cpuperf.sh"
+
+          sudo tee "$CPU_SH" > /dev/null << EOF
+          #!/system/bin/sh
+          # Exynos 7580 (j7elte) CPU, eMMC I/O & Volume panel side tuning
+          MODE="$CPU_MODE"
+          VOL_LEFT="$VOL_LEFT"
+
+          # Apply LineageOS Volume panel side (0=right, 1=left)
+          /system/bin/settings put secure volume_panel_on_left "\$VOL_LEFT" 2>/dev/null || true
+
+          if [ "\$MODE" != "stock" ]; then
+            for cpu in cpu0 cpu4; do
+              BASE="/sys/devices/system/cpu/\$cpu/cpufreq"
+              [ -d "\$BASE" ] || continue
+              MAX_FREQ=\$(cat "\$BASE/cpuinfo_max_freq" 2>/dev/null)
+
+              if [ "\$MODE" = "max_locked" ]; then
+                [ -f "\$BASE/scaling_governor" ] && echo performance > "\$BASE/scaling_governor" 2>/dev/null
+                [ -n "\$MAX_FREQ" ] && [ -f "\$BASE/scaling_min_freq" ] && echo "\$MAX_FREQ" > "\$BASE/scaling_min_freq" 2>/dev/null
+                [ -n "\$MAX_FREQ" ] && [ -f "\$BASE/scaling_max_freq" ] && echo "\$MAX_FREQ" > "\$BASE/scaling_max_freq" 2>/dev/null
+              else
+                [ -f "\$BASE/scaling_governor" ] && echo interactive > "\$BASE/scaling_governor" 2>/dev/null
+                [ -n "\$MAX_FREQ" ] && [ -f "\$BASE/scaling_max_freq" ] && echo "\$MAX_FREQ" > "\$BASE/scaling_max_freq" 2>/dev/null
+                INT="\$BASE/interactive"
+                if [ -d "\$INT" ]; then
+                  [ -f "\$INT/go_hispeed_load" ] && echo 70 > "\$INT/go_hispeed_load" 2>/dev/null
+                  [ -n "\$MAX_FREQ" ] && [ -f "\$INT/hispeed_freq" ] && echo "\$MAX_FREQ" > "\$INT/hispeed_freq" 2>/dev/null
+                  [ -f "\$INT/timer_rate" ] && echo 10000 > "\$INT/timer_rate" 2>/dev/null
+                  [ -f "\$INT/min_sample_time" ] && echo 60000 > "\$INT/min_sample_time" 2>/dev/null
+                  [ -f "\$INT/above_hispeed_delay" ] && echo 10000 > "\$INT/above_hispeed_delay" 2>/dev/null
+                  [ -f "\$INT/target_loads" ] && echo 60 > "\$INT/target_loads" 2>/dev/null
+                  [ -f "\$INT/io_is_busy" ] && echo 1 > "\$INT/io_is_busy" 2>/dev/null
+                fi
+              fi
+            done
+
+            # Snappier eMMC app launches
+            for q in /sys/block/mmcblk0/queue; do
+              [ -d "\$q" ] || continue
+              [ -f "\$q/read_ahead_kb" ] && echo 512 > "\$q/read_ahead_kb" 2>/dev/null
+              if [ -f "\$q/scheduler" ]; then
+                if grep -q deadline "\$q/scheduler" 2>/dev/null; then
+                  echo deadline > "\$q/scheduler" 2>/dev/null
+                elif grep -q noop "\$q/scheduler" 2>/dev/null; then
+                  echo noop > "\$q/scheduler" 2>/dev/null
+                fi
+              fi
+            done
+          fi
+          EOF
+
+          sudo tee "$CPU_RC" > /dev/null << 'EOF'
+          on property:sys.boot_completed=1
+              start j7_cpuperf
+
+          service j7_cpuperf /system/bin/sh /system/etc/j7_cpuperf.sh
+              class late_start
+              user root
+              group root
+              seclabel u:r:su:s0
+              oneshot
+              disabled
+          EOF
+
+          sudo chmod 0755 "$CPU_SH"
+          sudo chmod 0644 "$CPU_RC"
+          sudo chown 0:0 "$CPU_SH" "$CPU_RC"
+          sudo setfattr -n security.selinux -v u:object_r:system_file:s0 "$CPU_SH" "$CPU_RC" 2>/dev/null || true
+
+          df -h "$HOME/work/mnt"
           sync
           sudo umount "$HOME/work/mnt"
           e2fsck -fy system.img || true
 
-      - name: 4. Repack system.new.dat.br & flashable TWRP ZIP
+      - name: 4. Repack system.new.dat.br & verify flashable TWRP ZIP
         run: |
           set -e
           cd "$HOME/work"
@@ -294,13 +388,22 @@ jobs:
             -v 4 -o rom -p system system_sparse.img
           rm -f system_sparse.img
 
+          # Ensure patch.dat exists (empty file expected by block_image_update)
+          [ -f rom/system.patch.dat ] || touch rom/system.patch.dat
+
           brotli -q "${{ github.event.inputs.brotli_level }}" -f rom/system.new.dat -o rom/system.new.dat.br
           rm -f rom/system.new.dat
+
+          # Sanity checks before packaging
+          test -s rom/system.new.dat.br
+          test -s rom/system.transfer.list
+          ls -lh rom/system.new.dat.br rom/system.transfer.list rom/system.patch.dat
 
           OUT_ZIP="$HOME/work/20.0-20230925-LOWRAM-HTML6405-j7elte-b${{ github.run_number }}.zip"
           cd "$HOME/work/rom"
           zip -r -1 "$OUT_ZIP" .
           cd "$HOME/work"
+          unzip -t "$OUT_ZIP" > /dev/null
           sha256sum "$OUT_ZIP" > "$OUT_ZIP.sha256sum"
           ls -lh "$OUT_ZIP" "$OUT_ZIP.sha256sum"
 
@@ -315,8 +418,10 @@ jobs:
             - Blurs & boot animation disabled; unused system apps removed
             - Power HAL patched (`sec_touchkey`/`sec_touchscreen` disabled in `setInteractive`) to fix `i2c_lock_adapter` wake freeze & Watchdog soft reboots
             - Hidden kernel VM tuning + smart 60s low-RAM cache trim (`MemAvailable < 180 MB`)
+            - Exynos 7580 CPU & eMMC I/O profile: `${{ github.event.inputs.cpu_perf_mode }}`
+            - Volume panel side: `${{ github.event.inputs.volume_panel_side }}`
             - Launcher (`TrebuchetQuickStep`), Wi-Fi, Settings, Phone & WebView kept intact
-            - Flash in TWRP (no root required)
+            - Flash in TWRP with System unmounted (no root required)
           files: |
             /home/runner/work/20.0-20230925-LOWRAM-HTML6405-j7elte-b*.zip
             /home/runner/work/20.0-20230925-LOWRAM-HTML6405-j7elte-b*.zip.sha256sum
