@@ -19,6 +19,14 @@ on:
         description: "Disable boot animation (faster boot, less RAM spike)"
         type: boolean
         default: true
+      fix_power_hal_wake:
+        description: "Patch Power HAL (fixes i2c_lock_adapter wake freeze & Watchdog soft reboot)"
+        type: boolean
+        default: true
+      enable_smart_ram_boost:
+        description: "Bake hidden VM tuning + smart 60s low-RAM cache trim into ROM"
+        type: boolean
+        default: true
       brotli_level:
         description: "Brotli compression (1=fastest, 3=balanced, 6=smaller zip)"
         default: "3"
@@ -61,7 +69,7 @@ jobs:
           unzip -q input_rom.zip -d rom/
           ls -lh rom/
 
-      - name: 3. Extract system.img, debloat & apply Low-RAM tweaks
+      - name: 3. Extract system.img, debloat, patch Power HAL & apply Low-RAM tweaks
         run: |
           set -e
           cd "$HOME/work"
@@ -196,6 +204,79 @@ jobs:
             echo "debug.sf.nobootanimation=1" | sudo tee -a "$SYS/build.prop" > /dev/null
           fi
 
+          if [ "${{ github.event.inputs.fix_power_hal_wake }}" = "true" ]; then
+            echo "=== Patching Power HAL (fixes i2c_lock_adapter wake freeze & soft reboot) ==="
+            POWER_HAL="$SYS/vendor/bin/hw/android.hardware.power@1.0-service.exynos"
+            if [ -f "$POWER_HAL" ]; then
+              sudo python3 - "$POWER_HAL" << 'PYEOF'
+          import sys
+          path = sys.argv[1]
+          with open(path, "rb") as f:
+              data = f.read()
+          count_key = data.count(b"sec_touchkey")
+          count_ts = data.count(b"sec_touchscreen")
+          patched = (
+              data.replace(b"sec_touchkey", b"xec_touchkey")
+                  .replace(b"sec_touchscreen", b"xec_touchscreen")
+          )
+          assert len(patched) == len(data), f"Size mismatch: {len(data)} vs {len(patched)}"
+          if count_key or count_ts:
+              with open(path, "r+b") as f:
+                  f.write(patched)
+                  f.truncate()
+              print(f"Patched {path}: sec_touchkey={count_key}, sec_touchscreen={count_ts}, size={len(patched)} bytes")
+          else:
+              print(f"WARNING: Target strings not found in {path}")
+          PYEOF
+            else
+              echo "WARNING: Power HAL not found at $POWER_HAL"
+            fi
+          fi
+
+          if [ "${{ github.event.inputs.enable_smart_ram_boost }}" = "true" ]; then
+            echo "=== Baking hidden kernel VM tuning & smart 60s low-RAM boost ==="
+            INIT_RC="$SYS/etc/init/j7_ramboost.rc"
+            BOOST_SH="$SYS/etc/j7_ramboost.sh"
+
+            sudo tee "$BOOST_SH" > /dev/null << 'EOF'
+          #!/system/bin/sh
+          # Smart 60s RAM guard for SM-J700F (1.5 GB RAM):
+          # Only trims clean page cache when MemAvailable drops below 180 MB
+          # so active apps stay fast without constant eMMC reload stutter.
+          THRESHOLD_KB=184320
+          while true; do
+            sleep 60
+            AVAIL=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
+            if [ -n "$AVAIL" ] && [ "$AVAIL" -lt "$THRESHOLD_KB" ]; then
+              sync
+              echo 1 > /proc/sys/vm/drop_caches
+            fi
+          done
+          EOF
+
+            sudo tee "$INIT_RC" > /dev/null << 'EOF'
+          on property:sys.boot_completed=1
+              write /proc/sys/vm/swappiness 100
+              write /proc/sys/vm/vfs_cache_pressure 150
+              write /proc/sys/vm/dirty_background_ratio 5
+              write /proc/sys/vm/dirty_ratio 15
+              write /proc/sys/vm/min_free_kbytes 16384
+              start j7_ramboost
+
+          service j7_ramboost /system/bin/sh /system/etc/j7_ramboost.sh
+              class late_start
+              user root
+              group root
+              seclabel u:r:su:s0
+              disabled
+          EOF
+
+            sudo chmod 0755 "$BOOST_SH"
+            sudo chmod 0644 "$INIT_RC"
+            sudo chown 0:0 "$BOOST_SH" "$INIT_RC"
+            sudo setfattr -n security.selinux -v u:object_r:system_file:s0 "$BOOST_SH" "$INIT_RC" 2>/dev/null || true
+          fi
+
           sync
           sudo umount "$HOME/work/mnt"
           e2fsck -fy system.img || true
@@ -232,6 +313,8 @@ jobs:
             Repacked Low-RAM Android 13 (LineageOS 20.0) ROM for Samsung Galaxy J7 (`SM-J700F` / `j7elte`), based on `20.0-20230925-HTML6405-j7elte.zip`.
             - `ro.config.low_ram=true` (Android Go memory profile)
             - Blurs & boot animation disabled; unused system apps removed
+            - Power HAL patched (`sec_touchkey`/`sec_touchscreen` disabled in `setInteractive`) to fix `i2c_lock_adapter` wake freeze & Watchdog soft reboots
+            - Hidden kernel VM tuning + smart 60s low-RAM cache trim (`MemAvailable < 180 MB`)
             - Launcher (`TrebuchetQuickStep`), Wi-Fi, Settings, Phone & WebView kept intact
             - Flash in TWRP (no root required)
           files: |
