@@ -12,7 +12,11 @@ on:
         type: boolean
         default: true
       strip_bloat_apps:
-        description: "Remove heavy/unused Lineage & AOSP system apps"
+        description: "Remove heavy/unused Lineage & AOSP system apps (keeps Camera)"
+        type: boolean
+        default: true
+      keep_camera_app:
+        description: "Keep the stock Camera app (Aperture / Snap)"
         type: boolean
         default: true
       disable_boot_anim:
@@ -23,25 +27,22 @@ on:
         description: "Patch Power HAL (fixes i2c_lock_adapter wake freeze & Watchdog soft reboot)"
         type: boolean
         default: true
-      enable_smart_ram_boost:
-        description: "Bake hidden VM tuning + smart 60s low-RAM cache trim into ROM"
+      enable_wireless_display:
+        description: "Enable native Wireless Display / Miracast over p2p0"
+        type: boolean
+        default: true
+      enable_vm_tuning:
+        description: "Apply verified native init VM tuning for 1.36 GB RAM + zRAM"
         type: boolean
         default: true
       cpu_perf_mode:
-        description: "CPU performance profile (turbo=fast interactive, max_locked=performance governor, stock=untouched)"
+        description: "Exynos 7580 cpu0 interactive profile (turbo=verified fast, aggressive=max response, stock=untouched)"
         type: choice
         options:
           - turbo
-          - max_locked
+          - aggressive
           - stock
         default: turbo
-      volume_panel_side:
-        description: "LineageOS Volume panel side (right=default, left=near top-left button area)"
-        type: choice
-        options:
-          - right
-          - left
-        default: left
       brotli_level:
         description: "Brotli compression (1=fastest, 3=balanced, 6=smaller zip)"
         default: "3"
@@ -61,7 +62,7 @@ jobs:
           set -e
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            brotli curl unzip zip android-sdk-libsparse-utils e2fsprogs python3 git rsync
+            brotli curl unzip zip android-sdk-libsparse-utils e2fsprogs python3 git rsync attr
 
           mkdir -p "$HOME/tools"
           git clone --depth=1 https://github.com/xpirt/sdat2img.git "$HOME/tools/sdat2img"
@@ -84,7 +85,7 @@ jobs:
           unzip -q input_rom.zip -d rom/
           ls -lh rom/
 
-      - name: 3. Extract system.img, debloat, patch Power HAL & apply performance tweaks
+      - name: 3. Extract system.img, debloat (keep Camera), patch Power HAL & apply verified tweaks
         run: |
           set -e
           cd "$HOME/work"
@@ -122,7 +123,7 @@ jobs:
           echo "Detected system root: $SYS"
 
           if [ "${{ github.event.inputs.strip_bloat_apps }}" = "true" ]; then
-            echo "=== Removing heavy/unused system apps ==="
+            echo "=== Removing heavy/unused system apps (keeping Camera=${{ github.event.inputs.keep_camera_app }}) ==="
             BLOAT_APPS=(
               "Jelly"
               "Eleven"
@@ -147,18 +148,15 @@ jobs:
               "Browser2"
               "ExactCalculator"
               "Music"
-              "Snap"
-              "Aperture"
               "AudioFX"
               "Profiles"
               "FM2"
-              "TrebuchetQuickStep"
             )
-            # Note: keep TrebuchetQuickStep unless you have another launcher installed!
+            if [ "${{ github.event.inputs.keep_camera_app }}" != "true" ]; then
+              BLOAT_APPS+=("Snap" "Aperture")
+            fi
+
             for app in "${BLOAT_APPS[@]}"; do
-              if [ "$app" = "TrebuchetQuickStep" ]; then
-                continue
-              fi
               for dir in \
                 "$SYS/app/$app" \
                 "$SYS/priv-app/$app" \
@@ -172,6 +170,12 @@ jobs:
                 fi
               done
             done
+
+            # Verify camera app presence if kept
+            if [ "${{ github.event.inputs.keep_camera_app }}" = "true" ]; then
+              echo "=== Camera app check ==="
+              find "$SYS" -maxdepth 4 -type d \( -name "Aperture" -o -name "Snap" -o -name "Camera2" \) 2>/dev/null || true
+            fi
           fi
 
           if [ "${{ github.event.inputs.enable_low_ram_go }}" = "true" ]; then
@@ -191,8 +195,7 @@ jobs:
                 "dalvik.vm.heaptargetutilization" \
                 "dalvik.vm.heapminfree" \
                 "dalvik.vm.heapmaxfree" \
-                "persist.device_config.runtime_native_boot.iorap_readahead_enable" \
-                "debug.sf.nobootanimation"; do
+                "persist.device_config.runtime_native_boot.iorap_readahead_enable"; do
                 sudo sed -i "/^${key}=/d" "$PROP"
               done
 
@@ -217,7 +220,17 @@ jobs:
           fi
 
           if [ "${{ github.event.inputs.disable_boot_anim }}" = "true" ] && [ -f "$SYS/build.prop" ]; then
+            sudo sed -i '/^debug\.sf\.nobootanimation=/d' "$SYS/build.prop"
             echo "debug.sf.nobootanimation=1" | sudo tee -a "$SYS/build.prop" > /dev/null
+          fi
+
+          if [ "${{ github.event.inputs.enable_wireless_display }}" = "true" ] && [ -f "$SYS/build.prop" ]; then
+            echo "=== Enabling native Wireless Display (Miracast over p2p0) ==="
+            sudo sed -i '/^persist\.debug\.wfd\.enable=/d;/^persist\.sys\.wfd\.virtual=/d' "$SYS/build.prop"
+            sudo bash -c "cat >> '$SYS/build.prop'" << 'EOF'
+          persist.debug.wfd.enable=1
+          persist.sys.wfd.virtual=0
+          EOF
           fi
 
           if [ "${{ github.event.inputs.fix_power_hal_wake }}" = "true" ]; then
@@ -249,126 +262,71 @@ jobs:
             fi
           fi
 
-          if [ "${{ github.event.inputs.enable_smart_ram_boost }}" = "true" ]; then
-            echo "=== Baking hidden kernel VM tuning & smart 60s low-RAM boost ==="
-            INIT_RC="$SYS/etc/init/j7_ramboost.rc"
-            BOOST_SH="$SYS/etc/j7_ramboost.sh"
+          # Native init writes verified live on SM-J700F (Exynos 7580, kernel 3.10.61)
+          # Only cpu0/cpufreq cluster & noop scheduler exist; SELinux enforcing safe.
+          INIT_RC="$SYS/etc/init/j7_perf.rc"
+          sudo rm -f "$SYS/etc/init/j7_ramboost.rc" "$SYS/etc/j7_ramboost.sh" "$SYS/etc/init/j7_cpuperf.rc" "$SYS/etc/j7_cpuperf.sh"
 
-            sudo tee "$BOOST_SH" > /dev/null << 'EOF'
-          #!/system/bin/sh
-          # Smart 60s RAM guard for SM-J700F (1.5 GB RAM):
-          # Only trims clean page cache when MemAvailable drops below 180 MB
-          # so active apps stay fast without constant eMMC reload stutter.
-          THRESHOLD_KB=184320
-          while true; do
-            sleep 60
-            AVAIL=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
-            if [ -n "$AVAIL" ] && [ "$AVAIL" -lt "$THRESHOLD_KB" ]; then
-              sync
-              echo 1 > /proc/sys/vm/drop_caches
+          {
+            echo "on property:sys.boot_completed=1"
+
+            CPU_MODE="${{ github.event.inputs.cpu_perf_mode }}"
+            if [ "$CPU_MODE" = "aggressive" ]; then
+              echo "    write /sys/devices/system/cpu/cpu0/cpufreq/interactive/go_hispeed_load 45"
+              echo "    write /sys/devices/system/cpu/cpu0/cpufreq/interactive/target_loads 45"
+              echo "    write /sys/devices/system/cpu/cpu0/cpufreq/interactive/timer_rate 10000"
+              echo "    write /sys/devices/system/cpu/cpu0/cpufreq/interactive/above_hispeed_delay 5000"
+              echo "    write /sys/devices/system/cpu/cpu0/cpufreq/interactive/min_sample_time 80000"
+              echo "    write /sys/block/mmcblk0/queue/scheduler noop"
+              echo "    write /sys/block/mmcblk0/queue/read_ahead_kb 512"
+              echo "    write /sys/block/mmcblk0/queue/add_random 0"
+              echo "    write /sys/block/mmcblk0/queue/iostats 0"
+            elif [ "$CPU_MODE" = "turbo" ]; then
+              echo "    write /sys/devices/system/cpu/cpu0/cpufreq/interactive/go_hispeed_load 65"
+              echo "    write /sys/devices/system/cpu/cpu0/cpufreq/interactive/target_loads 60"
+              echo "    write /sys/devices/system/cpu/cpu0/cpufreq/interactive/timer_rate 10000"
+              echo "    write /sys/devices/system/cpu/cpu0/cpufreq/interactive/above_hispeed_delay 10000"
+              echo "    write /sys/devices/system/cpu/cpu0/cpufreq/interactive/min_sample_time 60000"
+              echo "    write /sys/block/mmcblk0/queue/scheduler noop"
+              echo "    write /sys/block/mmcblk0/queue/read_ahead_kb 512"
+              echo "    write /sys/block/mmcblk0/queue/add_random 0"
+              echo "    write /sys/block/mmcblk0/queue/iostats 0"
             fi
-          done
-          EOF
 
-            sudo tee "$INIT_RC" > /dev/null << 'EOF'
-          on property:sys.boot_completed=1
-              write /proc/sys/vm/swappiness 100
-              write /proc/sys/vm/vfs_cache_pressure 150
-              write /proc/sys/vm/dirty_background_ratio 5
-              write /proc/sys/vm/dirty_ratio 15
-              write /proc/sys/vm/min_free_kbytes 16384
-              start j7_ramboost
+            if [ "${{ github.event.inputs.enable_vm_tuning }}" = "true" ]; then
+              echo "    write /proc/sys/vm/swappiness 100"
+              echo "    write /proc/sys/vm/vfs_cache_pressure 100"
+              echo "    write /proc/sys/vm/min_free_kbytes 12288"
+              echo "    write /proc/sys/vm/page-cluster 0"
+            fi
+          } | sudo tee "$INIT_RC" > /dev/null
 
-          service j7_ramboost /system/bin/sh /system/etc/j7_ramboost.sh
-              class late_start
-              user root
-              group root
-              seclabel u:r:su:s0
-              disabled
-          EOF
+          sudo chmod 0644 "$INIT_RC"
+          sudo chown 0:0 "$INIT_RC"
+          sudo setfattr -n security.selinux -v u:object_r:system_file:s0 "$INIT_RC" 2>/dev/null || true
 
-            sudo chmod 0755 "$BOOST_SH"
-            sudo chmod 0644 "$INIT_RC"
-            sudo chown 0:0 "$BOOST_SH" "$INIT_RC"
-            sudo setfattr -n security.selinux -v u:object_r:system_file:s0 "$BOOST_SH" "$INIT_RC" 2>/dev/null || true
-          fi
+          echo "=== Generated $INIT_RC ==="
+          sudo cat "$INIT_RC"
 
-          CPU_MODE="${{ github.event.inputs.cpu_perf_mode }}"
-          VOL_SIDE="${{ github.event.inputs.volume_panel_side }}"
-          VOL_LEFT="0"
-          [ "$VOL_SIDE" = "left" ] && VOL_LEFT="1"
-
-          echo "=== Baking Exynos 7580 CPU profile ($CPU_MODE) & Volume panel side ($VOL_SIDE) ==="
-          CPU_RC="$SYS/etc/init/j7_cpuperf.rc"
-          CPU_SH="$SYS/etc/j7_cpuperf.sh"
-
-          sudo tee "$CPU_SH" > /dev/null << EOF
+          # Add non-root status check helper: run 'j7check' in adb shell
+          CHECK_BIN="$SYS/bin/j7check"
+          sudo bash -c "cat > '$CHECK_BIN'" << 'EOF'
           #!/system/bin/sh
-          # Exynos 7580 (j7elte) CPU, eMMC I/O & Volume panel side tuning
-          MODE="$CPU_MODE"
-          VOL_LEFT="$VOL_LEFT"
-
-          # Apply LineageOS Volume panel side (0=right, 1=left)
-          /system/bin/settings put secure volume_panel_on_left "\$VOL_LEFT" 2>/dev/null || true
-
-          if [ "\$MODE" != "stock" ]; then
-            for cpu in cpu0 cpu4; do
-              BASE="/sys/devices/system/cpu/\$cpu/cpufreq"
-              [ -d "\$BASE" ] || continue
-              MAX_FREQ=\$(cat "\$BASE/cpuinfo_max_freq" 2>/dev/null)
-
-              if [ "\$MODE" = "max_locked" ]; then
-                [ -f "\$BASE/scaling_governor" ] && echo performance > "\$BASE/scaling_governor" 2>/dev/null
-                [ -n "\$MAX_FREQ" ] && [ -f "\$BASE/scaling_min_freq" ] && echo "\$MAX_FREQ" > "\$BASE/scaling_min_freq" 2>/dev/null
-                [ -n "\$MAX_FREQ" ] && [ -f "\$BASE/scaling_max_freq" ] && echo "\$MAX_FREQ" > "\$BASE/scaling_max_freq" 2>/dev/null
-              else
-                [ -f "\$BASE/scaling_governor" ] && echo interactive > "\$BASE/scaling_governor" 2>/dev/null
-                [ -n "\$MAX_FREQ" ] && [ -f "\$BASE/scaling_max_freq" ] && echo "\$MAX_FREQ" > "\$BASE/scaling_max_freq" 2>/dev/null
-                INT="\$BASE/interactive"
-                if [ -d "\$INT" ]; then
-                  [ -f "\$INT/go_hispeed_load" ] && echo 70 > "\$INT/go_hispeed_load" 2>/dev/null
-                  [ -n "\$MAX_FREQ" ] && [ -f "\$INT/hispeed_freq" ] && echo "\$MAX_FREQ" > "\$INT/hispeed_freq" 2>/dev/null
-                  [ -f "\$INT/timer_rate" ] && echo 10000 > "\$INT/timer_rate" 2>/dev/null
-                  [ -f "\$INT/min_sample_time" ] && echo 60000 > "\$INT/min_sample_time" 2>/dev/null
-                  [ -f "\$INT/above_hispeed_delay" ] && echo 10000 > "\$INT/above_hispeed_delay" 2>/dev/null
-                  [ -f "\$INT/target_loads" ] && echo 60 > "\$INT/target_loads" 2>/dev/null
-                  [ -f "\$INT/io_is_busy" ] && echo 1 > "\$INT/io_is_busy" 2>/dev/null
-                fi
-              fi
-            done
-
-            # Snappier eMMC app launches
-            for q in /sys/block/mmcblk0/queue; do
-              [ -d "\$q" ] || continue
-              [ -f "\$q/read_ahead_kb" ] && echo 512 > "\$q/read_ahead_kb" 2>/dev/null
-              if [ -f "\$q/scheduler" ]; then
-                if grep -q deadline "\$q/scheduler" 2>/dev/null; then
-                  echo deadline > "\$q/scheduler" 2>/dev/null
-                elif grep -q noop "\$q/scheduler" 2>/dev/null; then
-                  echo noop > "\$q/scheduler" 2>/dev/null
-                fi
-              fi
-            done
-          fi
+          echo "=== J700F Non-Root Status ==="
+          echo "boot_completed: $(getprop sys.boot_completed)"
+          echo "low_ram:        $(getprop ro.config.low_ram)"
+          echo "wfd_enable:     $(getprop persist.debug.wfd.enable)"
+          echo "perf_rc:        $(ls -laZ /system/etc/init/j7_perf.rc 2>/dev/null || echo MISSING)"
+          echo "governor:       $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo blocked)"
+          echo "cur_freq:       $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo blocked)"
+          echo "=== time_in_state ==="
+          cat /sys/devices/system/cpu/cpu0/cpufreq/stats/time_in_state 2>/dev/null || echo blocked
+          echo "=== RAM / zRAM ==="
+          free -m
           EOF
-
-          sudo tee "$CPU_RC" > /dev/null << 'EOF'
-          on property:sys.boot_completed=1
-              start j7_cpuperf
-
-          service j7_cpuperf /system/bin/sh /system/etc/j7_cpuperf.sh
-              class late_start
-              user root
-              group root
-              seclabel u:r:su:s0
-              oneshot
-              disabled
-          EOF
-
-          sudo chmod 0755 "$CPU_SH"
-          sudo chmod 0644 "$CPU_RC"
-          sudo chown 0:0 "$CPU_SH" "$CPU_RC"
-          sudo setfattr -n security.selinux -v u:object_r:system_file:s0 "$CPU_SH" "$CPU_RC" 2>/dev/null || true
+          sudo chmod 0755 "$CHECK_BIN"
+          sudo chown 0:2000 "$CHECK_BIN"
+          sudo setfattr -n security.selinux -v u:object_r:system_file:s0 "$CHECK_BIN" 2>/dev/null || true
 
           df -h "$HOME/work/mnt"
           sync
@@ -388,13 +346,11 @@ jobs:
             -v 4 -o rom -p system system_sparse.img
           rm -f system_sparse.img
 
-          # Ensure patch.dat exists (empty file expected by block_image_update)
           [ -f rom/system.patch.dat ] || touch rom/system.patch.dat
 
           brotli -q "${{ github.event.inputs.brotli_level }}" -f rom/system.new.dat -o rom/system.new.dat.br
           rm -f rom/system.new.dat
 
-          # Sanity checks before packaging
           test -s rom/system.new.dat.br
           test -s rom/system.transfer.list
           ls -lh rom/system.new.dat.br rom/system.transfer.list rom/system.patch.dat
@@ -415,13 +371,15 @@ jobs:
           body: |
             Repacked Low-RAM Android 13 (LineageOS 20.0) ROM for Samsung Galaxy J7 (`SM-J700F` / `j7elte`), based on `20.0-20230925-HTML6405-j7elte.zip`.
             - `ro.config.low_ram=true` (Android Go memory profile)
-            - Blurs & boot animation disabled; unused system apps removed
+            - Blurs & boot animation disabled; unused system apps removed (**Camera app kept** via `keep_camera_app=${{ github.event.inputs.keep_camera_app }}`)
             - Power HAL patched (`sec_touchkey`/`sec_touchscreen` disabled in `setInteractive`) to fix `i2c_lock_adapter` wake freeze & Watchdog soft reboots
-            - Hidden kernel VM tuning + smart 60s low-RAM cache trim (`MemAvailable < 180 MB`)
-            - Exynos 7580 CPU & eMMC I/O profile: `${{ github.event.inputs.cpu_perf_mode }}`
-            - Volume panel side: `${{ github.event.inputs.volume_panel_side }}`
-            - Launcher (`TrebuchetQuickStep`), Wi-Fi, Settings, Phone & WebView kept intact
-            - Flash in TWRP with System unmounted (no root required)
+            - Wireless Display (`persist.debug.wfd.enable=1` + `persist.sys.wfd.virtual=0`) enabled over `p2p0`
+            - Hardware-verified native `init` tuning (`/system/etc/init/j7_perf.rc`, SELinux enforcing safe):
+              - Exynos 7580 `cpu0` `interactive` profile: `${{ github.event.inputs.cpu_perf_mode }}` (`turbo`: `go_hispeed_load=65`, `target_loads=60`, `timer_rate=10000`, `above_hispeed_delay=10000`, `min_sample_time=60000`)
+              - eMMC queue: `scheduler=noop`, `read_ahead_kb=512`, `add_random=0`, `iostats=0`
+              - VM / zRAM (`1,020 MB` zRAM): `swappiness=100`, `vfs_cache_pressure=100`, `min_free_kbytes=12288`, `page-cluster=0`
+            - Built-in non-root status command: run **`j7check`** in `adb shell` to view `boot_completed`, `low_ram`, `wfd_enable`, `j7_perf.rc` SELinux label, CPU governor/clock/`time_in_state`, and `free -m` RAM/zRAM totals without root.
+            - Flash in TWRP with System unmounted.
           files: |
             /home/runner/work/20.0-20230925-LOWRAM-HTML6405-j7elte-b*.zip
             /home/runner/work/20.0-20230925-LOWRAM-HTML6405-j7elte-b*.zip.sha256sum
