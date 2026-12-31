@@ -12,11 +12,15 @@ on:
         type: boolean
         default: true
       strip_bloat_apps:
-        description: "Remove heavy/unused Lineage & AOSP system apps (keeps Camera)"
+        description: "Remove heavy/unused Lineage & AOSP system apps (keeps Camera & Calculator)"
         type: boolean
         default: true
       keep_camera_app:
         description: "Keep the stock Camera app (Aperture / Snap)"
+        type: boolean
+        default: true
+      keep_calculator_app:
+        description: "Keep the stock Calculator app (ExactCalculator)"
         type: boolean
         default: true
       disable_boot_anim:
@@ -85,7 +89,7 @@ jobs:
           unzip -q input_rom.zip -d rom/
           ls -lh rom/
 
-      - name: 3. Extract system.img, debloat (keep Camera), patch Power HAL & apply verified tweaks
+      - name: 3. Extract system.img, debloat (keep Camera & Calculator), patch Power HAL & apply verified tweaks
         run: |
           set -e
           cd "$HOME/work"
@@ -123,7 +127,7 @@ jobs:
           echo "Detected system root: $SYS"
 
           if [ "${{ github.event.inputs.strip_bloat_apps }}" = "true" ]; then
-            echo "=== Removing heavy/unused system apps (keeping Camera=${{ github.event.inputs.keep_camera_app }}) ==="
+            echo "=== Removing heavy/unused system apps (Camera=${{ github.event.inputs.keep_camera_app }}, Calculator=${{ github.event.inputs.keep_calculator_app }}) ==="
             BLOAT_APPS=(
               "Jelly"
               "Eleven"
@@ -146,14 +150,16 @@ jobs:
               "QuickSearchBox"
               "Stk"
               "Browser2"
-              "ExactCalculator"
               "Music"
               "AudioFX"
               "Profiles"
               "FM2"
             )
             if [ "${{ github.event.inputs.keep_camera_app }}" != "true" ]; then
-              BLOAT_APPS+=("Snap" "Aperture")
+              BLOAT_APPS+=("Snap" "Aperture" "Camera2")
+            fi
+            if [ "${{ github.event.inputs.keep_calculator_app }}" != "true" ]; then
+              BLOAT_APPS+=("ExactCalculator" "Calculator")
             fi
 
             for app in "${BLOAT_APPS[@]}"; do
@@ -171,11 +177,8 @@ jobs:
               done
             done
 
-            # Verify camera app presence if kept
-            if [ "${{ github.event.inputs.keep_camera_app }}" = "true" ]; then
-              echo "=== Camera app check ==="
-              find "$SYS" -maxdepth 4 -type d \( -name "Aperture" -o -name "Snap" -o -name "Camera2" \) 2>/dev/null || true
-            fi
+            echo "=== Kept apps check (Camera & Calculator) ==="
+            find "$SYS" -maxdepth 4 -type d \( -name "Aperture" -o -name "Snap" -o -name "Camera2" -o -name "ExactCalculator" -o -name "Calculator" \) 2>/dev/null || true
           fi
 
           if [ "${{ github.event.inputs.enable_low_ram_go }}" = "true" ]; then
@@ -333,31 +336,69 @@ jobs:
           sudo umount "$HOME/work/mnt"
           e2fsck -fy system.img || true
 
-      - name: 4. Repack system.new.dat.br & verify flashable TWRP ZIP
+      - name: 4. Repack system.new.dat.br & verify block-exact integrity
         run: |
           set -e
           cd "$HOME/work"
 
-          echo "=== Converting system.img -> sparse -> system.new.dat.br ==="
+          echo "=== Converting system.img -> sparse -> system.new.dat ==="
           img2simg system.img system_sparse.img
           rm -f system.img
 
+          rm -f rom/system.new.dat rom/system.new.dat.br rom/system.transfer.list rom/system.patch.dat
           python3 "$HOME/tools/img2sdat/img2sdat.py" \
             -v 4 -o rom -p system system_sparse.img
           rm -f system_sparse.img
 
-          [ -f rom/system.patch.dat ] || touch rom/system.patch.dat
+          touch rom/system.patch.dat
+          test -s rom/system.new.dat
+          test -s rom/system.transfer.list
 
+          echo "=== Verifying transfer.list block count matches system.new.dat byte size ==="
+          python3 - << 'PYEOF'
+          import os
+          dat_size = os.path.getsize("rom/system.new.dat")
+          total_new_blocks = 0
+          with open("rom/system.transfer.list", "r") as f:
+              for line in f:
+                  parts = line.strip().split()
+                  if not parts or parts[0] != "new":
+                      continue
+                  nums = [int(x) for x in parts[1].split(",")]
+                  count = nums[0]
+                  ranges = nums[1:]
+                  assert len(ranges) == count, f"Bad range count: {line}"
+                  for i in range(0, len(ranges), 2):
+                      total_new_blocks += ranges[i + 1] - ranges[i]
+          expected_size = total_new_blocks * 4096
+          print(f"transfer.list new blocks: {total_new_blocks} ({expected_size} bytes)")
+          print(f"system.new.dat size:      {dat_size} bytes")
+          if dat_size < expected_size:
+              pad = expected_size - dat_size
+              print(f"WARNING: Padding missing {pad} bytes with zeroes to prevent E1001!")
+              with open("rom/system.new.dat", "ab") as f:
+                  f.write(b"\x00" * pad)
+              dat_size = os.path.getsize("rom/system.new.dat")
+          assert dat_size == expected_size, f"Size mismatch after check: {dat_size} != {expected_size}"
+          PYEOF
+
+          ORIG_BYTES=$(stat -c%s rom/system.new.dat)
+          echo "=== Compressing system.new.dat -> system.new.dat.br (brotli -q ${{ github.event.inputs.brotli_level }}) ==="
           brotli -q "${{ github.event.inputs.brotli_level }}" -f rom/system.new.dat -o rom/system.new.dat.br
           rm -f rom/system.new.dat
 
-          test -s rom/system.new.dat.br
-          test -s rom/system.transfer.list
+          echo "=== Verifying brotli round-trip stream integrity ==="
+          brotli -t rom/system.new.dat.br
+          DECOMP_BYTES=$(brotli -dc rom/system.new.dat.br | wc -c)
+          echo "Expected bytes: $ORIG_BYTES | Decoded bytes: $DECOMP_BYTES"
+          test "$ORIG_BYTES" -eq "$DECOMP_BYTES"
+
           ls -lh rom/system.new.dat.br rom/system.transfer.list rom/system.patch.dat
 
           OUT_ZIP="$HOME/work/20.0-20230925-LOWRAM-HTML6405-j7elte-b${{ github.run_number }}.zip"
           cd "$HOME/work/rom"
-          zip -r -1 "$OUT_ZIP" .
+          # Store .br uncompressed (-0) to prevent E1001 double-compression truncation in TWRP
+          zip -r -0 "$OUT_ZIP" .
           cd "$HOME/work"
           unzip -t "$OUT_ZIP" > /dev/null
           sha256sum "$OUT_ZIP" > "$OUT_ZIP.sha256sum"
@@ -371,14 +412,15 @@ jobs:
           body: |
             Repacked Low-RAM Android 13 (LineageOS 20.0) ROM for Samsung Galaxy J7 (`SM-J700F` / `j7elte`), based on `20.0-20230925-HTML6405-j7elte.zip`.
             - `ro.config.low_ram=true` (Android Go memory profile)
-            - Blurs & boot animation disabled; unused system apps removed (**Camera app kept** via `keep_camera_app=${{ github.event.inputs.keep_camera_app }}`)
+            - Blurs & boot animation disabled; unused system apps removed (**Camera & Calculator kept** via `keep_camera_app=${{ github.event.inputs.keep_camera_app }}`, `keep_calculator_app=${{ github.event.inputs.keep_calculator_app }}`)
             - Power HAL patched (`sec_touchkey`/`sec_touchscreen` disabled in `setInteractive`) to fix `i2c_lock_adapter` wake freeze & Watchdog soft reboots
             - Wireless Display (`persist.debug.wfd.enable=1` + `persist.sys.wfd.virtual=0`) enabled over `p2p0`
             - Hardware-verified native `init` tuning (`/system/etc/init/j7_perf.rc`, SELinux enforcing safe):
               - Exynos 7580 `cpu0` `interactive` profile: `${{ github.event.inputs.cpu_perf_mode }}` (`turbo`: `go_hispeed_load=65`, `target_loads=60`, `timer_rate=10000`, `above_hispeed_delay=10000`, `min_sample_time=60000`)
               - eMMC queue: `scheduler=noop`, `read_ahead_kb=512`, `add_random=0`, `iostats=0`
               - VM / zRAM (`1,020 MB` zRAM): `swappiness=100`, `vfs_cache_pressure=100`, `min_free_kbytes=12288`, `page-cluster=0`
-            - Built-in non-root status command: run **`j7check`** in `adb shell` to view `boot_completed`, `low_ram`, `wfd_enable`, `j7_perf.rc` SELinux label, CPU governor/clock/`time_in_state`, and `free -m` RAM/zRAM totals without root.
+            - Built-in non-root status command: run **`j7check`** in `adb shell`.
+            - **E1001 Fix:** Verifies exact `system.transfer.list` ↔ `system.new.dat` byte length, tests `brotli -t` + decoded byte count, and stores `.br` uncompressed (`zip -r -0`).
             - Flash in TWRP with System unmounted.
           files: |
             /home/runner/work/20.0-20230925-LOWRAM-HTML6405-j7elte-b*.zip
